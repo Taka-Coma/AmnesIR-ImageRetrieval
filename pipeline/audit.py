@@ -3,6 +3,8 @@
   python pipeline/audit.py build --data amnesir-v1 --zip images.zip --zip images2.zip \\
          --distractors-zip work/distract/sub2k/distractors.zip --out audit [--n 100] [--seed 0]
   (open audit/index.html in a browser, answer, and press "Export answers")
+  python pipeline/audit.py extend --data amnesir-v1 --zip images.zip --zip images2.zip \\
+         --distractors-zip work/distract/sub2k/distractors.zip --out audit --n 300 --all-targets
   python pipeline/audit.py score --out audit --answers audit_answers.json
 
 build samples six item types from the release and writes a self-contained annotation page:
@@ -91,73 +93,143 @@ def mark(query, spans, cls):
     return "".join(out)
 
 
-def build(a):
-    data, out = Path(a.data), Path(a.out)
-    if (out / "key.json").exists() and not a.overwrite:
-        sys.exit(f"{out} already has an audit (use --overwrite to rebuild; this changes the sample)")
-    rng = random.Random(a.seed)
-    imgs = Images(a.zip + [a.distractors_zip], out, a.side)
+LEVELS = ("1", "25p", "50p", "75p", "100p")
+
+
+def detail_item(t, r, d):
+    claim = d["wrong_claim" if t == "wrong" else "vague_claim"]
+    return {"type": t, "file": r["file"], "query": r["query"], "claim": claim, "kind": d["kind"],
+            "phrase": d["phrase"], "html": mark(r["query"], [d["span"]], "d")}
+
+
+def rewrite_item(r, precise):
+    p = precise[r["file"]]
+    it = {"type": r["op"], "variant": r["variant"], "file": r["file"], "query": r["query"],
+          "html": html.escape(r["query"]), "precise": p}
+    if r["op"] == "omit":
+        it["removed"] = [t["phrase"] for t in r["targets"]]
+        it["precise_html"] = mark(p, [t["span"] for t in r["targets"]], "d")
+    else:
+        it["precise_html"] = html.escape(p)
+    return it
+
+
+def distractor_item(r, precise, details):
+    q = precise[r["file"]]
+    it = {"type": r["type"], "file": r["file"], "edited": r["name"], "query": q, "html": html.escape(q)}
+    if r["type"] == "target":
+        sp = next(d["span"] for d in details[r["file"]]["details"] if d["i"] == r["i"])
+        it |= {"claim": r["wrong_claim"], "kind": r["kind"], "phrase": r["phrase"], "wrong": r["wrong"],
+               "html": mark(q, [sp], "d")}
+    return it
+
+
+def rewrite_plan(n):
+    """Items per rewrite variant: omit half (equal per level), para a quarter, gist the rest."""
+    return [(f"omit-{lv}", n // 10) for lv in LEVELS] + [("para", n // 4), ("gist", n - n // 2 - n // 4)]
+
+
+def load(data):
     precise = {r["file"]: r["query"] for r in jl(data / "precise.jsonl")}
     details = {r["file"]: r for r in jl(data / "details.jsonl")}
-    n = a.n
-
-    items = []
-    # orig
-    for f in rng.sample(sorted(precise), n):
-        items.append({"type": "orig", "file": f, "query": precise[f], "html": html.escape(precise[f])})
-    # wrong and vague: one usable detail of a different image each
-    for t, claim in (("wrong", "wrong_claim"), ("vague", "vague_claim")):
-        fs = rng.sample(sorted(f for f, r in details.items() if r["order"]), n)
-        for f in fs:
-            r = details[f]
-            d = r["details"][rng.choice(r["order"])]
-            items.append({"type": t, "file": f, "query": r["query"], "claim": d[claim], "kind": d["kind"],
-                          "phrase": d["phrase"], "html": mark(r["query"], [d["span"]], "d")})
-    # rewrites: omit 50 (10 per level), para 25, gist 25
     by_v = defaultdict(list)
     for r in jl(data / "queries.jsonl"):
         if r["op"] in ("omit", "para", "gist"):
             by_v[r["variant"]].append(r)
-    plan = [(f"omit-{lv}", n // 10) for lv in ("1", "25p", "50p", "75p", "100p")]
-    plan += [("para", n // 4), ("gist", n - n // 2 - n // 4)]
-    for v, k in plan:
-        for r in rng.sample(by_v[v], k):
-            it = {"type": r["op"], "variant": v, "file": r["file"], "query": r["query"], "html": html.escape(r["query"]),
-                  "precise": precise[r["file"]]}
-            if r["op"] == "omit":
-                it["removed"] = [t["phrase"] for t in r["targets"]]
-                it["precise_html"] = mark(precise[r["file"]], [t["span"] for t in r["targets"]], "d")
-            else:
-                it["precise_html"] = html.escape(precise[r["file"]])
-            items.append(it)
-    # distractors and null controls
     ds = list(jl(data / "distractors" / "distractors.jsonl"))
-    for t in ("target", "null"):
-        for r in rng.sample([d for d in ds if d["type"] == t], n):
-            q = precise[r["file"]]
-            it = {"type": t, "file": r["file"], "edited": r["name"], "query": q, "html": html.escape(q)}
-            if t == "target":
-                sp = next(d["span"] for d in details[r["file"]]["details"] if d["i"] == r["i"])
-                it |= {"claim": r["wrong_claim"], "kind": r["kind"], "phrase": r["phrase"], "wrong": r["wrong"],
-                       "html": mark(q, [sp], "d")}
-            items.append(it)
+    return precise, details, by_v, ds
 
-    for k, it in enumerate(items):
+
+def finish(items, start, imgs):
+    """Give new items their ids, images and questions."""
+    for k, it in enumerate(items, start):
         it["id"] = f"{GROUPS.index('rewrite' if it['type'] in ('omit', 'para', 'gist') else it['type'])}-{k:04d}"
         it["img"] = imgs.save(it["file"])
         if "edited" in it:
             it["img2"] = imgs.save(it["edited"])
         it["questions"] = [[q, text] for q, text, _ in QUESTIONS[it["type"]]]
-        if (k + 1) % 100 == 0:
-            print(f"images for {k + 1}/{len(items)} items", flush=True)
-    key = {it["id"]: {"type": it["type"], "variant": it.get("variant"), "kind": it.get("kind"), "file": it["file"],
-                      "expected": {q: e for q, _, e in QUESTIONS[it["type"]]}} for it in items}
+        if (k - start + 1) % 100 == 0:
+            print(f"images for {k - start + 1}/{len(items)} new items", flush=True)
+
+
+def key_entry(it):
+    return {"type": it["type"], "variant": it.get("variant"), "kind": it.get("kind"), "file": it["file"],
+            "expected": {q: e for q, _, e in QUESTIONS[it["type"]]}}
+
+
+def write(out, items, key):
     (out / "key.json").write_text(json.dumps(key, ensure_ascii=False, indent=0))
     page = PAGE.replace("/*ITEMS*/", json.dumps(
-        [{k: v for k, v in it.items() if k not in ("kind",)} for it in items], ensure_ascii=False))
+        [{k: v for k, v in it.items() if k != "kind"} for it in items], ensure_ascii=False))
     (out / "index.html").write_text(page, encoding="utf-8")
-    print(f"{len(items)} items: " + ", ".join(f"{t} {c}" for t, c in Counter(it["type"] for it in items).items()))
+    c = Counter(it.get("variant") or it["type"] for it in items)
+    print(f"{len(items)} items: " + ", ".join(f"{t} {n}" for t, n in c.items()))
     print(f"open {out / 'index.html'}")
+
+
+def build(a):
+    data, out = Path(a.data), Path(a.out)
+    if (out / "key.json").exists() and not a.overwrite:
+        sys.exit(f"{out} already has an audit (use extend to add items; --overwrite rebuilds and changes the sample)")
+    rng = random.Random(a.seed)
+    imgs = Images(a.zip + [a.distractors_zip], out, a.side)
+    precise, details, by_v, ds = load(data)
+    n = a.n
+
+    items = []
+    for f in rng.sample(sorted(precise), n):
+        items.append({"type": "orig", "file": f, "query": precise[f], "html": html.escape(precise[f])})
+    # wrong and vague: one usable detail of a different image each
+    for t in ("wrong", "vague"):
+        for f in rng.sample(sorted(f for f, r in details.items() if r["order"]), n):
+            r = details[f]
+            items.append(detail_item(t, r, r["details"][rng.choice(r["order"])]))
+    for v, k in rewrite_plan(n):
+        items += [rewrite_item(r, precise) for r in rng.sample(by_v[v], k)]
+    for t in ("target", "null"):
+        items += [distractor_item(r, precise, details) for r in rng.sample([d for d in ds if d["type"] == t], n)]
+    finish(items, 0, imgs)
+    write(out, items, {it["id"]: key_entry(it) for it in items})
+
+
+def extend(a):
+    """Add items up to --n per type (and every target with --all-targets), keeping the existing items as they are."""
+    data, out = Path(a.data), Path(a.out)
+    page = (out / "index.html").read_text(encoding="utf-8")
+    items = json.loads(page.split("const ITEMS=", 1)[1].split(";\nconst KEY=", 1)[0])
+    key = json.loads((out / "key.json").read_text())
+    if [it["id"] for it in items] != list(key):
+        sys.exit("index.html and key.json do not match")
+    rng = random.Random(f"{a.seed}:extend:{len(items)}")
+    imgs = Images(a.zip + [a.distractors_zip], out, a.side)
+    precise, details, by_v, ds = load(data)
+    have = Counter(it.get("variant") or it["type"] for it in items)
+    used = defaultdict(set)
+    for it in items:
+        used[it.get("variant") or it["type"]].add(it.get("edited") or it["file"])
+
+    def need(slot, goal, pool):
+        k = len(pool) if goal is None else goal - have[slot]
+        if k > len(pool):
+            sys.exit(f"{slot}: only {len(pool)} unused items left, {k} asked")
+        return rng.sample(pool, max(k, 0))
+
+    new = []
+    for f in need("orig", a.n, sorted(set(precise) - used["orig"])):
+        new.append({"type": "orig", "file": f, "query": precise[f], "html": html.escape(precise[f])})
+    for t in ("wrong", "vague"):
+        for f in need(t, a.n, sorted(f for f, r in details.items() if r["order"] and f not in used[t])):
+            r = details[f]
+            new.append(detail_item(t, r, r["details"][rng.choice(r["order"])]))
+    for v, k in rewrite_plan(a.n):
+        new += [rewrite_item(r, precise) for r in need(v, k, [r for r in by_v[v] if r["file"] not in used[v]])]
+    for t in ("target", "null"):
+        goal = None if (t == "target" and a.all_targets) else a.n
+        pool = [d for d in ds if d["type"] == t and d["name"] not in used[t]]
+        new += [distractor_item(r, precise, details) for r in need(t, goal, pool)]
+    finish(new, len(items), imgs)
+    key |= {it["id"]: key_entry(it) for it in new}
+    write(out, items + new, key)
 
 
 def wilson(k, n, z=1.96):
@@ -306,12 +378,20 @@ def main():
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--side", type=int, default=900, help="long side of the shown images")
     b.add_argument("--overwrite", action="store_true")
+    e = sp.add_parser("extend", help="add items to an existing audit; answers given so far stay valid")
+    for x in ("--data", "--distractors-zip", "--out"):
+        e.add_argument(x, required=True)
+    e.add_argument("--zip", action="append", required=True)
+    e.add_argument("--n", type=int, required=True, help="items per type after extending")
+    e.add_argument("--all-targets", action="store_true", help="include every target distractor")
+    e.add_argument("--seed", type=int, default=0)
+    e.add_argument("--side", type=int, default=900)
     s = sp.add_parser("score")
     s.add_argument("--out", required=True, help="the folder written by build (key.json)")
     s.add_argument("--answers", required=True, help="exported audit_answers.json")
     s.add_argument("--to", default=None, help="also write the result as JSON")
     a = ap.parse_args()
-    build(a) if a.cmd == "build" else score(a)
+    {"build": build, "extend": extend, "score": score}[a.cmd](a)
 
 
 if __name__ == "__main__":
