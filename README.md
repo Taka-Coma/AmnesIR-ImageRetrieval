@@ -1,4 +1,4 @@
-# AmnesIR: text-to-image retrieval with forgetful queries
+# AmnesIR: A Dataset for Image Retrieval from Forgotten and Misremembered Details
 
 AmnesIR is a benchmark for text-to-image retrieval when the searcher remembers the target image imperfectly.
 Each of 68,360 Visual Genome photos has a **precise query** that already retrieves it within the top 10. The precise
