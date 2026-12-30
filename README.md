@@ -69,6 +69,7 @@ Full tables are in the dataset card and in `baselines/` of the data package.
 | `pipeline/retrieval_eval.py` | image and text embeddings and ranks for the six encoders |
 | `pipeline/dups.py` | near-duplicate groups in Visual Genome |
 | `pipeline/release.py` | builds the data package, including the dev/test split |
+| `pipeline/audit.py` | human audit of the judges' decisions: samples items, writes an offline annotation page, scores agreement |
 | `pipeline/amnesia_paired.py`, `dups_view.py`, `rank_view.py` | analysis and inspection helpers |
 | `release/card.md`, `release/SHA256SUMS` | dataset card and checksums of the data package |
 
